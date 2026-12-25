@@ -28,6 +28,7 @@ License
 #include "indexedOctree.H"
 #include "treeDataPoint.H"
 #include "mathematicalConstants.H"
+#include "Pstream.H"
 #include <cmath>
 
 // * * * * * * * * * * * * * * Local helpers * * * * * * * * * * * * * * * //
@@ -36,6 +37,20 @@ namespace
 {
 
 using namespace Foam;
+
+// Combine operator for gathering a list whose entries are computed on one
+// rank each and left empty on the others
+struct takeNonEmptyEqOp
+{
+    template<class T>
+    void operator()(T& x, const T& y) const
+    {
+        if (x.empty() && !y.empty())
+        {
+            x = y;
+        }
+    }
+};
 
 //- Local tangent frame of a face
 struct faceFrame
@@ -522,8 +537,21 @@ void Foam::highOrderPatchRemap::calcWeights()
             );
     }
 
+    // Faces this rank builds: all of them unless the setup is distributed
+    const bool dist = distribute_ && Pstream::parRun() && Pstream::nProcs() > 1;
+    auto mine = [dist](const label i)
+    {
+        return !dist || (i % Pstream::nProcs()) == Pstream::myProcNo();
+    };
+
     for (label faceI = 0; faceI < nFrom; ++faceI)
     {
+        if (!mine(faceI))
+        {
+            orderUsed_[faceI] = -1;
+            continue;
+        }
+
         const faceFrame& F = frFrom[faceI];
 
         // Candidate neighbours: all faces within a sphere holding at least
@@ -688,6 +716,50 @@ void Foam::highOrderPatchRemap::calcWeights()
         }
     }
 
+    if (dist)
+    {
+        Pstream::listCombineReduce(stencil, takeNonEmptyEqOp());
+        Pstream::listCombineReduce(basisOf, takeNonEmptyEqOp());
+
+        // Coefficient matrices travel as flat row-major lists
+        List<scalarList> flat(nFrom);
+        for (label faceI = 0; faceI < nFrom; ++faceI)
+        {
+            if (mine(faceI))
+            {
+                const scalarRectangularMatrix& C = coeffs[faceI];
+                flat[faceI].setSize(C.m()*C.n());
+                for (label m = 0; m < C.m(); ++m)
+                {
+                    for (label i = 0; i < C.n(); ++i)
+                    {
+                        flat[faceI][m*C.n() + i] = C(m, i);
+                    }
+                }
+            }
+        }
+        Pstream::listCombineReduce(flat, takeNonEmptyEqOp());
+        for (label faceI = 0; faceI < nFrom; ++faceI)
+        {
+            if (!mine(faceI))
+            {
+                const label nr = basisOf[faceI].size();
+                const label nc = stencil[faceI].size();
+                scalarRectangularMatrix C(nr, nc);
+                for (label m = 0; m < nr; ++m)
+                {
+                    for (label i = 0; i < nc; ++i)
+                    {
+                        C(m, i) = flat[faceI][m*nc + i];
+                    }
+                }
+                coeffs[faceI] = C;
+            }
+        }
+        Pstream::listCombineReduce(orderUsed_, maxEqOp<label>());
+        reduce(diag_.maxStencilNormalAngle, maxOp<scalar>());
+    }
+
     // Bounding boxes of the "from" faces
     List<boundBox> boxFrom(nFrom);
     forAll(boxFrom, faceI)
@@ -707,6 +779,11 @@ void Foam::highOrderPatchRemap::calcWeights()
 
     for (label sI = 0; sI < nTo; ++sI)
     {
+        if (!mine(sI))
+        {
+            continue;
+        }
+
         const faceFrame& T = frTo[sI];
         boundBox boxS(pointField(polyTo[sI]), false);
         boxS.grow(0.5*gapTol_*T.h + SMALL);
@@ -884,6 +961,16 @@ void Foam::highOrderPatchRemap::calcWeights()
         }
     }
 
+    if (dist)
+    {
+        Pstream::listCombineReduce(addressing_, takeNonEmptyEqOp());
+        Pstream::listCombineReduce(weights_, takeNonEmptyEqOp());
+        Pstream::listCombineReduce(covTo, plusEqOp<scalar>());
+        Pstream::listCombineReduce(covFrom, plusEqOp<scalar>());
+        reduce(diag_.maxNormalAngle, maxOp<scalar>());
+        reduce(diag_.maxGap, maxOp<scalar>());
+    }
+
     // Diagnostics
     diag_.orderRequested = order_;
     diag_.minOrderUsed = order_;
@@ -993,6 +1080,7 @@ Foam::highOrderPatchRemap::highOrderPatchRemap
     (
         dict.lookupOrDefault<word>("incompleteCoverage", "fatal") == "warn"
     ),
+    distribute_(dict.lookupOrDefault<bool>("distributeSetup", false)),
     addressing_(),
     weights_(),
     orderUsed_(),

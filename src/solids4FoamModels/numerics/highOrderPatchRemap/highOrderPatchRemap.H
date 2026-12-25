@@ -71,7 +71,19 @@ Description
         normalTolerance     10;     // degrees
         gapTolerance        0.1;    // normal gap / face size
         incompleteCoverage  fatal;  // fatal | warn
+        distributeSetup     no;     // yes: share the setup between ranks
     \endverbatim
+
+    distributeSetup: both patches are replicated on every rank, and by
+    default every rank builds the whole transfer. With "distributeSetup yes"
+    in a parallel run, each rank builds the reconstructions and the weights
+    of every nProcs-th face only, and the parts are then gathered, so that
+    every rank holds the complete transfer. The weights are bit-identical to
+    those of the default setup; only the setup time changes. The object must
+    then be constructed on all ranks together, as the interface mappings do.
+    Warnings about individual faces are printed by the master rank only, so
+    with distributeSetup they cover the master's share of the faces; the
+    counts in the diagnostics cover all faces.
 
 SourceFiles
     highOrderPatchRemap.C
@@ -157,6 +169,9 @@ private:
 
         //- Report incomplete coverage as a warning instead of an error
         const bool warnOnly_;
+
+        //- Share the setup between the ranks of a parallel run
+        const bool distribute_;
 
         //- Face transfer: "to" face i takes sum_j weights_[i][j] times the
         //  value of "from" face addressing_[i][j]

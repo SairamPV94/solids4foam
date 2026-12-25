@@ -598,6 +598,11 @@ release. For complete commit-level details and contributor information, see the
   interfaces; the quasi-monolithic `conservativeTractionTransfer` cannot be
   combined with it. `applications/test/highOrderPatchRemap`, run by `Alltest`,
   tests reproduction, conservation, convergence, partial coverage and corners.
+  `highOrderAMICoeffs { distributeSetup yes; }` shares the setup of the
+  transfer between the ranks of a parallel run (each builds every nProcs-th
+  face, then the parts are gathered); the weights are bit-identical to the
+  default replicated setup, and the setup is about 3 times faster on 4 ranks.
+  It matters when `interpolatorUpdateFrequency` rebuilds the transfer often.
 - `solids/poroelasticity/terzaghiConsolidation` tutorial: one-dimensional
   consolidation of a soil layer with `poroLinearGeometry`. Its regression test
   compares the pore pressure and the displacement with Terzaghi's exact
