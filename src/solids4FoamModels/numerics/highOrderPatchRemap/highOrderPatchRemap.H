@@ -76,14 +76,18 @@ Description
 
     distributeSetup: both patches are replicated on every rank, and by
     default every rank builds the whole transfer. With "distributeSetup yes"
-    in a parallel run, each rank builds the reconstructions and the weights
-    of every nProcs-th face only, and the parts are then gathered, so that
-    every rank holds the complete transfer. The weights are bit-identical to
-    those of the default setup; only the setup time changes. The object must
-    then be constructed on all ranks together, as the interface mappings do.
-    Warnings about individual faces are printed by the master rank only, so
-    with distributeSetup they cover the master's share of the faces; the
-    counts in the diagnostics cover all faces.
+    in a parallel run, each rank builds the reconstructions of every
+    nProcs-th "from" face only, intersects these faces with the "to" faces
+    and records the contribution of each intersecting pair to the weights.
+    The records of all ranks are gathered, and every rank adds them up in
+    the order of the default setup, so that the weights, the addressing and
+    the diagnostics are bit-identical to those of the default setup; only
+    the setup time changes. The object must be constructed on all ranks
+    together, as the interface mappings do. Every rank still holds the
+    complete transfer, so the memory use is not reduced. Warnings are
+    printed by the master rank only, so with distributeSetup the warnings
+    about individual pairs of faces (incompleteCoverage warn) are replaced
+    by one warning per kind with their number over all ranks.
 
 SourceFiles
     highOrderPatchRemap.C

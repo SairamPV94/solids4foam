@@ -718,44 +718,8 @@ void Foam::highOrderPatchRemap::calcWeights()
 
     if (dist)
     {
-        Pstream::listCombineReduce(stencil, takeNonEmptyEqOp());
-        Pstream::listCombineReduce(basisOf, takeNonEmptyEqOp());
-
-        // Coefficient matrices travel as flat row-major lists
-        List<scalarList> flat(nFrom);
-        for (label faceI = 0; faceI < nFrom; ++faceI)
-        {
-            if (mine(faceI))
-            {
-                const scalarRectangularMatrix& C = coeffs[faceI];
-                flat[faceI].setSize(C.m()*C.n());
-                for (label m = 0; m < C.m(); ++m)
-                {
-                    for (label i = 0; i < C.n(); ++i)
-                    {
-                        flat[faceI][m*C.n() + i] = C(m, i);
-                    }
-                }
-            }
-        }
-        Pstream::listCombineReduce(flat, takeNonEmptyEqOp());
-        for (label faceI = 0; faceI < nFrom; ++faceI)
-        {
-            if (!mine(faceI))
-            {
-                const label nr = basisOf[faceI].size();
-                const label nc = stencil[faceI].size();
-                scalarRectangularMatrix C(nr, nc);
-                for (label m = 0; m < nr; ++m)
-                {
-                    for (label i = 0; i < nc; ++i)
-                    {
-                        C(m, i) = flat[faceI][m*nc + i];
-                    }
-                }
-                coeffs[faceI] = C;
-            }
-        }
+        // Each rank keeps the reconstructions of its own "from" faces: the
+        // weights are assembled from their contributions below
         Pstream::listCombineReduce(orderUsed_, maxEqOp<label>());
         reduce(diag_.maxStencilNormalAngle, maxOp<scalar>());
     }
@@ -777,198 +741,448 @@ void Foam::highOrderPatchRemap::calcWeights()
     diag_.maxGap = 0;
     scalarList phi;
 
-    for (label sI = 0; sI < nTo; ++sI)
+    // Per-face warnings of a distributed setup, counted on each rank
+    label nAngleWarn = 0;
+    label nGapWarn = 0;
+
+    // Box of "to" face sI, and the box that holds the centroids of the
+    // "from" faces that may intersect it
+    auto boxOfTo = [&](const label sI)
     {
-        if (!mine(sI))
-        {
-            continue;
-        }
-
-        const faceFrame& T = frTo[sI];
         boundBox boxS(pointField(polyTo[sI]), false);
-        boxS.grow(0.5*gapTol_*T.h + SMALL);
+        boxS.grow(0.5*gapTol_*frTo[sI].h + SMALL);
+        return boxS;
+    };
+    auto searchBoxOfTo = [&](const boundBox& boxS)
+    {
+        treeBoundBox searchBb(boxS);
+        searchBb.min() -= point::uniform(maxRadiusFrom);
+        searchBb.max() += point::uniform(maxRadiusFrom);
+        return searchBb;
+    };
 
-        auto to2 = [&](const point& p)
-        {
-            pt2 q;
-            q.x = (p - T.c) & T.t1;
-            q.y = (p - T.c) & T.t2;
-            return q;
-        };
-
-        // Fan triangles of the "to" face, counter-clockwise
+    // Fan triangles of "to" face sI in its own plane, counter-clockwise
+    auto toPlane = [&](const label sI, const point& p)
+    {
+        const faceFrame& T = frTo[sI];
+        pt2 q;
+        q.x = (p - T.c) & T.t1;
+        q.y = (p - T.c) & T.t2;
+        return q;
+    };
+    auto fanOfTo = [&](const label sI, List<List<pt2>>& triS)
+    {
         const List<point>& ps = polyTo[sI];
-        List<List<pt2>> triS(ps.size());
-        const pt2 cS = to2(T.c);
+        triS.setSize(ps.size());
+        const pt2 cS = toPlane(sI, frTo[sI].c);
         forAll(ps, i)
         {
-            List<pt2> tri({cS, to2(ps[i]), to2(ps[(i + 1) % ps.size()])});
+            List<pt2> tri
+            ({cS, toPlane(sI, ps[i]), toPlane(sI, ps[(i + 1) % ps.size()])});
             if (signedArea(tri) < 0)
             {
                 Swap(tri[1], tri[2]);
             }
             triS[i] = tri;
         }
+    };
 
-        Map<scalar> wMap;
+    // Intersection of "to" face sI (fan triS) and "from" face fI: returns
+    // the overlap area and sets I to the integrals of the basis of fI over it
+    auto intersect = [&]
+    (
+        const label sI,
+        const List<List<pt2>>& triS,
+        const label fI,
+        scalarList& I
+    )
+    {
+        const faceFrame& T = frTo[sI];
+        const faceFrame& F = frFrom[fI];
+        const List<point>& pf = polyFrom[fI];
+        const pt2 cF = toPlane(sI, F.c);
+        const List<labelPair>& e = basisOf[fI];
+        I.setSize(e.size());
+        I = 0.0;
+        scalar overlap = 0;
 
-        treeBoundBox searchBb(boxS);
-        searchBb.min() -= point::uniform(maxRadiusFrom);
-        searchBb.max() += point::uniform(maxRadiusFrom);
-        labelList candS(tree.findBox(searchBb));
-        Foam::sort(candS);
-
-        forAll(candS, cI)
+        forAll(pf, i)
         {
-            const label fI = candS[cI];
-            if (!boxS.overlaps(boxFrom[fI]))
+            List<pt2> triF
+            ({cF, toPlane(sI, pf[i]), toPlane(sI, pf[(i + 1) % pf.size()])});
+            if (signedArea(triF) < 0)
             {
-                continue;
+                Swap(triF[1], triF[2]);
             }
 
-            const faceFrame& F = frFrom[fI];
-            const List<point>& pf = polyFrom[fI];
-            const pt2 cF = to2(F.c);
-            const List<labelPair>& e = basisOf[fI];
-            const label nb = e.size();
-            scalarList I(nb, 0.0);
-            scalar overlap = 0;
-
-            forAll(pf, i)
+            forAll(triS, t)
             {
-                List<pt2> triF({cF, to2(pf[i]), to2(pf[(i + 1) % pf.size()])});
-                if (signedArea(triF) < 0)
+                const List<pt2> poly = clipPolygon(triF, triS[t]);
+                if (poly.size() < 3)
                 {
-                    Swap(triF[1], triF[2]);
+                    continue;
                 }
 
-                forAll(triS, t)
+                for (label v = 1; v + 1 < poly.size(); ++v)
                 {
-                    const List<pt2> poly = clipPolygon(triF, triS[t]);
-                    if (poly.size() < 3)
+                    const pt2& a = poly[0];
+                    const pt2& b = poly[v];
+                    const pt2& c = poly[v + 1];
+                    const scalar ar =
+                        0.5
+                       *(
+                            (b.x - a.x)*(c.y - a.y)
+                          - (c.x - a.x)*(b.y - a.y)
+                        );
+                    if (mag(ar) < VSMALL)
                     {
                         continue;
                     }
+                    overlap += mag(ar);
 
-                    for (label v = 1; v + 1 < poly.size(); ++v)
+                    forAll(rq, q)
                     {
-                        const pt2& a = poly[0];
-                        const pt2& b = poly[v];
-                        const pt2& c = poly[v + 1];
-                        const scalar ar =
-                            0.5
-                           *(
-                                (b.x - a.x)*(c.y - a.y)
-                              - (c.x - a.x)*(b.y - a.y)
-                            );
-                        if (mag(ar) < VSMALL)
+                        const scalar X =
+                            a.x + rq[q].x*(b.x - a.x) + rq[q].y*(c.x - a.x);
+                        const scalar Y =
+                            a.y + rq[q].x*(b.y - a.y) + rq[q].y*(c.y - a.y);
+                        point x = T.c + X*T.t1 + Y*T.t2;
+                        // Onto the plane of the "from" face
+                        x -= ((x - F.c) & F.n)*F.n;
+                        basisValues(F, e, x, phi);
+                        const scalar wq = 2*mag(ar)*rw[q];
+                        forAll(I, m)
                         {
-                            continue;
-                        }
-                        overlap += mag(ar);
-
-                        forAll(rq, q)
-                        {
-                            const scalar X =
-                                a.x + rq[q].x*(b.x - a.x) + rq[q].y*(c.x - a.x);
-                            const scalar Y =
-                                a.y + rq[q].x*(b.y - a.y) + rq[q].y*(c.y - a.y);
-                            point x = T.c + X*T.t1 + Y*T.t2;
-                            // Onto the plane of the "from" face
-                            x -= ((x - F.c) & F.n)*F.n;
-                            basisValues(F, e, x, phi);
-                            const scalar wq = 2*mag(ar)*rw[q];
-                            forAll(I, m)
-                            {
-                                I[m] += wq*phi[m];
-                            }
+                            I[m] += wq*phi[m];
                         }
                     }
                 }
             }
+        }
 
-            if (overlap < 1e-14*areaTo[sI])
+        return overlap;
+    };
+
+    // Check the normals and the gap of an intersecting pair
+    auto checkPair = [&](const label sI, const label fI)
+    {
+        const faceFrame& T = frTo[sI];
+        const faceFrame& F = frFrom[fI];
+        const scalar ang =
+            Foam::acos(min(mag(F.n & T.n), scalar(1)))/degToRad;
+        diag_.maxNormalAngle = max(diag_.maxNormalAngle, ang);
+        diag_.maxGap = max(diag_.maxGap, mag((F.c - T.c) & T.n)/T.h);
+
+        if (ang > normalTol_)
+        {
+            if (warnOnly_ && dist)
+            {
+                // Warnings are master-only: count, report after the gather
+                ++nAngleWarn;
+            }
+            else if (warnOnly_)
+            {
+                WarningInFunction
+                    << "Faces " << fI << " and " << sI << " intersect "
+                    << "with normals " << ang << " degrees apart" << endl;
+            }
+            else
+            {
+                FatalErrorInFunction
+                    << "Faces " << fI << " (from) and " << sI << " (to) "
+                    << "intersect with normals " << ang << " degrees "
+                    << "apart, above normalTolerance " << normalTol_
+                    << ". The interface patches are not consistent, or "
+                    << "the interface is curved, which this mapping does "
+                    << "not support" << exit(FatalError);
+            }
+        }
+
+        const scalar gap = mag((F.c - T.c) & T.n)/T.h;
+        if (gap > gapTol_)
+        {
+            if (warnOnly_ && dist)
+            {
+                ++nGapWarn;
+            }
+            else if (warnOnly_)
+            {
+                WarningInFunction
+                    << "Faces " << fI << " and " << sI << " intersect "
+                    << "with a normal gap of " << gap << " face sizes"
+                    << endl;
+            }
+            else
+            {
+                FatalErrorInFunction
+                    << "Faces " << fI << " (from) and " << sI << " (to) "
+                    << "intersect with a normal gap of " << gap
+                    << " face sizes, above gapTolerance " << gapTol_
+                    << exit(FatalError);
+            }
+        }
+    };
+
+    // Contribution of the pair to the weights of "to" face sI: entry i is
+    // the weight of stencil face stencil[fI][i]
+    auto contribution = [&]
+    (
+        const label sI,
+        const label fI,
+        const scalarList& I,
+        scalarList& w
+    )
+    {
+        const labelList& st = stencil[fI];
+        const scalarRectangularMatrix& C = coeffs[fI];
+        const label nb = I.size();
+        w.setSize(st.size());
+        forAll(st, i)
+        {
+            scalar c = 0;
+            for (label m = 0; m < nb; ++m)
+            {
+                c += I[m]*C(m, i);
+            }
+            w[i] = c/areaTo[sI];
+        }
+    };
+
+    if (!dist)
+    {
+        List<List<pt2>> triS;
+        scalarList I, w;
+
+        for (label sI = 0; sI < nTo; ++sI)
+        {
+            const boundBox boxS(boxOfTo(sI));
+            fanOfTo(sI, triS);
+
+            Map<scalar> wMap;
+
+            labelList candS(tree.findBox(searchBoxOfTo(boxS)));
+            Foam::sort(candS);
+
+            forAll(candS, cI)
+            {
+                const label fI = candS[cI];
+                if (!boxS.overlaps(boxFrom[fI]))
+                {
+                    continue;
+                }
+
+                const scalar overlap = intersect(sI, triS, fI, I);
+                if (overlap < 1e-14*areaTo[sI])
+                {
+                    continue;
+                }
+
+                checkPair(sI, fI);
+
+                covTo[sI] += overlap;
+                covFrom[fI] += overlap;
+
+                contribution(sI, fI, I, w);
+                const labelList& st = stencil[fI];
+                forAll(st, i)
+                {
+                    wMap(st[i]) += w[i];
+                }
+            }
+
+            addressing_[sI] = wMap.sortedToc();
+            weights_[sI].setSize(addressing_[sI].size());
+            forAll(addressing_[sI], i)
+            {
+                weights_[sI][i] = wMap[addressing_[sI][i]];
+            }
+        }
+    }
+    else
+    {
+        // Each rank intersects its own "from" faces with the "to" faces,
+        // using the same candidate test as the loop over the "to" faces
+        // above, and records the contribution of every pair. The records of
+        // all ranks are gathered, and every rank adds them up in the order
+        // of the loop above, so that the weights are bit-identical
+        pointField centresTo(nTo);
+        scalar maxRadiusTo = 0;
+        scalar maxHTo = 0;
+        forAll(centresTo, sI)
+        {
+            centresTo[sI] = frTo[sI].c;
+            maxHTo = max(maxHTo, frTo[sI].h);
+            forAll(polyTo[sI], i)
+            {
+                maxRadiusTo =
+                    max(maxRadiusTo, mag(polyTo[sI][i] - frTo[sI].c));
+            }
+        }
+        treeBoundBox treeToBb(centresTo);
+        treeToBb.inflate(1e-4);
+        treeToBb.min() -= point::uniform(1e-4*maxRadiusTo);
+        treeToBb.max() += point::uniform(1e-4*maxRadiusTo);
+        const indexedOctree<treeDataPoint> treeTo
+        (
+            treeDataPoint(centresTo),
+            treeToBb,
+            10,     // maxLevels
+            10,     // maxLeafRatio
+            3.0     // maxDuplicity
+        );
+
+        // Records: to face, from face, number of stencil faces, stencil
+        // faces (labels); overlap, contributions (scalars)
+        DynamicList<label> recL;
+        DynamicList<scalar> recS;
+        List<List<pt2>> triS;
+        scalarList I, w;
+
+        for (label fI = 0; fI < nFrom; ++fI)
+        {
+            if (!mine(fI))
             {
                 continue;
             }
 
-            const scalar ang =
-                Foam::acos(min(mag(F.n & T.n), scalar(1)))/degToRad;
-            diag_.maxNormalAngle = max(diag_.maxNormalAngle, ang);
-            diag_.maxGap = max(diag_.maxGap, mag((F.c - T.c) & T.n)/T.h);
+            // "to" faces whose box overlaps that of fI: a superset of the
+            // pairs of the loop above (gap and radius margins included)
+            treeBoundBox bb(boxFrom[fI]);
+            const scalar grow = maxRadiusTo + 0.5*gapTol_*maxHTo + 2*SMALL;
+            bb.min() -= point::uniform(grow);
+            bb.max() += point::uniform(grow);
+            labelList candT(treeTo.findBox(bb));
+            Foam::sort(candT);
 
-            if (ang > normalTol_)
+            forAll(candT, cI)
             {
-                if (warnOnly_)
-                {
-                    WarningInFunction
-                        << "Faces " << fI << " and " << sI << " intersect "
-                        << "with normals " << ang << " degrees apart" << endl;
-                }
-                else
-                {
-                    FatalErrorInFunction
-                        << "Faces " << fI << " (from) and " << sI << " (to) "
-                        << "intersect with normals " << ang << " degrees "
-                        << "apart, above normalTolerance " << normalTol_
-                        << ". The interface patches are not consistent, or "
-                        << "the interface is curved, which this mapping does "
-                        << "not support" << exit(FatalError);
-                }
-            }
+                const label sI = candT[cI];
+                const boundBox boxS(boxOfTo(sI));
 
-            const scalar gap = mag((F.c - T.c) & T.n)/T.h;
-            if (gap > gapTol_)
-            {
-                if (warnOnly_)
+                // The test of the loop above, exactly
+                if
+                (
+                   !searchBoxOfTo(boxS).contains(centresFrom[fI])
+                || !boxS.overlaps(boxFrom[fI])
+                )
                 {
-                    WarningInFunction
-                        << "Faces " << fI << " and " << sI << " intersect "
-                        << "with a normal gap of " << gap << " face sizes"
-                        << endl;
+                    continue;
                 }
-                else
-                {
-                    FatalErrorInFunction
-                        << "Faces " << fI << " (from) and " << sI << " (to) "
-                        << "intersect with a normal gap of " << gap
-                        << " face sizes, above gapTolerance " << gapTol_
-                        << exit(FatalError);
-                }
-            }
 
-            covTo[sI] += overlap;
-            covFrom[fI] += overlap;
-
-            const labelList& st = stencil[fI];
-            const scalarRectangularMatrix& C = coeffs[fI];
-            forAll(st, i)
-            {
-                scalar c = 0;
-                for (label m = 0; m < nb; ++m)
+                fanOfTo(sI, triS);
+                const scalar overlap = intersect(sI, triS, fI, I);
+                if (overlap < 1e-14*areaTo[sI])
                 {
-                    c += I[m]*C(m, i);
+                    continue;
                 }
-                wMap(st[i]) += c/areaTo[sI];
+
+                checkPair(sI, fI);
+                contribution(sI, fI, I, w);
+
+                const labelList& st = stencil[fI];
+                recL.append(sI);
+                recL.append(fI);
+                recL.append(st.size());
+                recL.append(st);
+                recS.append(overlap);
+                recS.append(w);
             }
         }
 
-        addressing_[sI] = wMap.sortedToc();
-        weights_[sI].setSize(addressing_[sI].size());
-        forAll(addressing_[sI], i)
+        // Gather the records of all ranks (one contiguous list per rank)
+        List<labelList> allL(Pstream::nProcs());
+        List<scalarList> allS(Pstream::nProcs());
+        allL[Pstream::myProcNo()].transfer(recL);
+        allS[Pstream::myProcNo()].transfer(recS);
+        Pstream::allGatherList(allL);
+        Pstream::allGatherList(allS);
+
+        // Index the pairs by (to face, from face)
+        DynamicList<label> pairTo, pairFrom, pairProc, pairL, pairS;
+        forAll(allL, procI)
         {
-            weights_[sI][i] = wMap[addressing_[sI][i]];
+            const labelList& L = allL[procI];
+            label iL = 0, iS = 0;
+            while (iL < L.size())
+            {
+                pairTo.append(L[iL]);
+                pairFrom.append(L[iL + 1]);
+                pairProc.append(procI);
+                pairL.append(iL);
+                pairS.append(iS);
+                const label n = L[iL + 2];
+                iL += 3 + n;
+                iS += 1 + n;
+            }
         }
-    }
+        labelList order(identity(pairTo.size()));
+        std::sort
+        (
+            order.begin(),
+            order.end(),
+            [&](const label a, const label b)
+            {
+                return
+                    pairTo[a] < pairTo[b]
+                 || (pairTo[a] == pairTo[b] && pairFrom[a] < pairFrom[b]);
+            }
+        );
 
-    if (dist)
-    {
-        Pstream::listCombineReduce(addressing_, takeNonEmptyEqOp());
-        Pstream::listCombineReduce(weights_, takeNonEmptyEqOp());
-        Pstream::listCombineReduce(covTo, plusEqOp<scalar>());
-        Pstream::listCombineReduce(covFrom, plusEqOp<scalar>());
+        // Add the contributions up in the order of the loop above
+        label k = 0;
+        for (label sI = 0; sI < nTo; ++sI)
+        {
+            Map<scalar> wMap;
+            while (k < order.size() && pairTo[order[k]] == sI)
+            {
+                const label pI = order[k];
+                const labelList& L = allL[pairProc[pI]];
+                const scalarList& S = allS[pairProc[pI]];
+                const label iL = pairL[pI];
+                const label iS = pairS[pI];
+                const label fI = pairFrom[pI];
+                const label n = L[iL + 2];
+
+                covTo[sI] += S[iS];
+                covFrom[fI] += S[iS];
+                for (label i = 0; i < n; ++i)
+                {
+                    wMap(L[iL + 3 + i]) += S[iS + 1 + i];
+                }
+                ++k;
+            }
+
+            addressing_[sI] = wMap.sortedToc();
+            weights_[sI].setSize(addressing_[sI].size());
+            forAll(addressing_[sI], i)
+            {
+                weights_[sI][i] = wMap[addressing_[sI][i]];
+            }
+        }
+
         reduce(diag_.maxNormalAngle, maxOp<scalar>());
         reduce(diag_.maxGap, maxOp<scalar>());
+
+        // WarningInFunction prints on the master only, so the per-face
+        // warnings of faces built on the other ranks are reported here
+        reduce(nAngleWarn, sumOp<label>());
+        reduce(nGapWarn, sumOp<label>());
+        if (nAngleWarn > 0)
+        {
+            WarningInFunction
+                << nAngleWarn << " pairs of intersecting faces have normals "
+                << "more than normalTolerance " << normalTol_ << " degrees "
+                << "apart (largest " << diag_.maxNormalAngle << " degrees). "
+                << "Set distributeSetup no to list them" << endl;
+        }
+        if (nGapWarn > 0)
+        {
+            WarningInFunction
+                << nGapWarn << " pairs of intersecting faces have a normal gap "
+                << "above gapTolerance " << gapTol_ << " face sizes (largest "
+                << diag_.maxGap << "). Set distributeSetup no to list them"
+                << endl;
+        }
     }
 
     // Diagnostics
